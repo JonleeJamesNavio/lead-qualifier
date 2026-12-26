@@ -6,7 +6,8 @@ from typing import Annotated, Literal
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, HTTPException, Security
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field as DBField, Session, SQLModel, create_engine, select
 
 load_dotenv()
@@ -32,11 +33,19 @@ class Lead(BaseModel):
     email: str | None = Field(default=None, max_length=254)
     monthly_bill: float = Field(ge=0, allow_inf_nan=False)
 
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().lower()
+        return value or None  # blank becomes None, meaning "no email"
+
 
 class LeadRecord(SQLModel, table=True):
     id: int | None = DBField(default=None, primary_key=True)
     name: str
-    email: str | None = None
+    email: str | None = DBField(default=None, unique=True, index=True)
     monthly_bill: float
     status: str
 
@@ -61,21 +70,40 @@ def qualify(
         list[Lead], Body(min_length=1, max_length=MAX_LEADS_PER_REQUEST)
     ],
 ):
-    records = []
-    for lead in leads:
-        has_email = bool(lead.email and lead.email.strip())
-        if has_email and lead.monthly_bill >= 3000:
-            status = "qualified"
-        else:
-            status = "unqualified"
-        records.append(LeadRecord(**lead.model_dump(), status=status))
-
+    saved = []
     with Session(engine) as session:
-        session.add_all(records)
-        session.commit()
-        for record in records:
+        for lead in leads:
+            if lead.email and lead.monthly_bill >= 3000:
+                status = "qualified"
+            else:
+                status = "unqualified"
+
+            record = None
+            if lead.email:
+                record = session.exec(
+                    select(LeadRecord).where(LeadRecord.email == lead.email)
+                ).first()
+
+            if record:  # same email seen before: update instead of duplicating
+                record.name = lead.name
+                record.monthly_bill = lead.monthly_bill
+                record.status = status
+            else:
+                record = LeadRecord(**lead.model_dump(), status=status)
+
+            session.add(record)
+            saved.append(record)
+
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            raise HTTPException(
+                status_code=409, detail="Conflicting lead data, please retry"
+            )
+        for record in saved:
             session.refresh(record)
-    return records
+    return saved
 
 
 @app.get("/leads", dependencies=[Depends(require_api_key)])
