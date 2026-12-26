@@ -15,9 +15,10 @@ API_KEY = os.getenv("LEAD_API_KEY")
 if not API_KEY:
     raise RuntimeError("LEAD_API_KEY is not set. Add it to your .env file.")
 
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///leads.db")
 MAX_LEADS_PER_REQUEST = 100
 
-engine = create_engine("sqlite:///leads.db")
+engine = create_engine(DATABASE_URL)
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
@@ -26,6 +27,14 @@ def require_api_key(provided: str | None = Security(api_key_header)):
         provided.encode(), API_KEY.encode()
     ):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+def get_session():
+    with Session(engine) as session:
+        yield session
+
+
+SessionDep = Annotated[Session, Depends(get_session)]
 
 
 class Lead(BaseModel):
@@ -69,47 +78,49 @@ def qualify(
     leads: Annotated[
         list[Lead], Body(min_length=1, max_length=MAX_LEADS_PER_REQUEST)
     ],
+    session: SessionDep,
 ):
     saved = []
-    with Session(engine) as session:
-        for lead in leads:
-            if lead.email and lead.monthly_bill >= 3000:
-                status = "qualified"
-            else:
-                status = "unqualified"
+    for lead in leads:
+        if lead.email and lead.monthly_bill >= 3000:
+            status = "qualified"
+        else:
+            status = "unqualified"
 
-            record = None
-            if lead.email:
-                record = session.exec(
-                    select(LeadRecord).where(LeadRecord.email == lead.email)
-                ).first()
+        record = None
+        if lead.email:
+            record = session.exec(
+                select(LeadRecord).where(LeadRecord.email == lead.email)
+            ).first()
 
-            if record:  # same email seen before: update instead of duplicating
-                record.name = lead.name
-                record.monthly_bill = lead.monthly_bill
-                record.status = status
-            else:
-                record = LeadRecord(**lead.model_dump(), status=status)
+        if record:  # same email seen before: update instead of duplicating
+            record.name = lead.name
+            record.monthly_bill = lead.monthly_bill
+            record.status = status
+        else:
+            record = LeadRecord(**lead.model_dump(), status=status)
 
-            session.add(record)
-            saved.append(record)
+        session.add(record)
+        saved.append(record)
 
-        try:
-            session.commit()
-        except IntegrityError:
-            session.rollback()
-            raise HTTPException(
-                status_code=409, detail="Conflicting lead data, please retry"
-            )
-        for record in saved:
-            session.refresh(record)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(
+            status_code=409, detail="Conflicting lead data, please retry"
+        )
+    for record in saved:
+        session.refresh(record)
     return saved
 
 
 @app.get("/leads", dependencies=[Depends(require_api_key)])
-def list_leads(status: Literal["qualified", "unqualified"] | None = None):
+def list_leads(
+    session: SessionDep,
+    status: Literal["qualified", "unqualified"] | None = None,
+):
     query = select(LeadRecord)
     if status:
         query = query.where(LeadRecord.status == status)
-    with Session(engine) as session:
-        return session.exec(query).all()
+    return session.exec(query).all()
