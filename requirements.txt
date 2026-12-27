@@ -1,3 +1,4 @@
 fastapi[standard]==0.168.3
 sqlmodel==0.0.52
 psycopg[binary]==3.3.11
+alembic==1.20.1

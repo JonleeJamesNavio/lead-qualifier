@@ -1,6 +1,5 @@
 import os
 import secrets
-from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
 from dotenv import load_dotenv
@@ -8,7 +7,9 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Security
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Field as DBField, Session, SQLModel, create_engine, select
+from sqlmodel import Session, create_engine, select
+
+from models import LeadRecord
 
 load_dotenv()
 API_KEY = os.getenv("LEAD_API_KEY")
@@ -51,21 +52,7 @@ class Lead(BaseModel):
         return value or None  # blank becomes None, meaning "no email"
 
 
-class LeadRecord(SQLModel, table=True):
-    id: int | None = DBField(default=None, primary_key=True)
-    name: str
-    email: str | None = DBField(default=None, unique=True, index=True)
-    monthly_bill: float
-    status: str
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    SQLModel.metadata.create_all(engine)
-    yield
-
-
-app = FastAPI(lifespan=lifespan)
+app = FastAPI()
 
 
 @app.get("/health")
