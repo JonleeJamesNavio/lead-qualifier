@@ -1,4 +1,5 @@
 # Lead Qualifier
+![CI](https://github.com/JonleeJamesNavio/lead-qualifier/actions/workflows/ci.yml/badge.svg)
 
 A small REST API that validates incoming sales leads, qualifies them with a simple rule, stores them in PostgreSQL, and lets you list and filter them. Built to practice backend engineering: FastAPI, SQLModel, SQL, Alembic migrations, pytest and Docker Compose.
 
