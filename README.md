@@ -1,6 +1,6 @@
 # Lead Qualifier
 
-A small REST API that validates incoming sales leads, qualifies them with a simple rule, stores them, and lets you list and filter them. Built to practice backend engineering: FastAPI, SQLModel, SQL, pytest and Docker.
+A small REST API that validates incoming sales leads, qualifies them with a simple rule, stores them in PostgreSQL, and lets you list and filter them. Built to practice backend engineering: FastAPI, SQLModel, SQL, Alembic migrations, pytest and Docker Compose.
 
 > All example data in this repository is made up. Never commit real lead data or secrets.
 
@@ -17,28 +17,48 @@ A small REST API that validates incoming sales leads, qualifies them with a simp
 - **Email identifies a lead.** Emails are trimmed and lowercased. Sending the same email again updates the existing lead instead of creating a duplicate, so retries from automation tools are safe. A unique database constraint backs this up.
 - **API key authentication.** `POST /leads/qualify` and `GET /leads` require an `X-API-Key` header. The app refuses to start if no key is configured.
 - **Limits.** At most 100 leads per request, and length limits on names and emails.
+- **Schema changes go through migrations.** The app never creates tables itself. Alembic migrations define the schema, and the container applies pending ones on startup. Each lead also has a `source` column (default `api`), added through a migration; the API does not set it yet.
 
 ## Run it with Docker
 
 ```bash
 cp .env.example .env
-# put a real random key in .env, for example:
-python -c "import secrets; print(secrets.token_urlsafe(32))"
+# put real random values in .env:
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # LEAD_API_KEY
+python -c "import secrets; print(secrets.token_hex(24))"       # POSTGRES_PASSWORD
 
 docker compose up --build -d
 ```
 
-The API listens on `http://127.0.0.1:8000` (your machine only). Interactive docs are at `/docs`. The database lives in a Docker volume, so it survives restarts. `docker compose down` keeps the data. `docker compose down -v` deletes it.
+This starts PostgreSQL and the API. Migrations run automatically when the API container starts. The API listens on `http://127.0.0.1:8000` (your machine only), with interactive docs at `/docs`. The database is not exposed outside the Compose network and its data lives in a Docker volume, so it survives restarts. `docker compose down` keeps the data. `docker compose down -v` deletes it.
+
+To run your own SQL against the database:
+
+```bash
+docker compose exec db psql -U leads -d leads
+```
 
 ## Run it locally
+
+Locally the app uses a SQLite file (`leads.db`) unless `DATABASE_URL` is set.
 
 ```bash
 python -m venv .venv
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1    macOS/Linux: source .venv/bin/activate
-pip install -r requirements-dev.txt
+python -m pip install -r requirements-dev.txt
 cp .env.example .env   # then set LEAD_API_KEY
+python -m alembic upgrade head
 fastapi dev main.py
 ```
+
+## Changing the database schema
+
+1. Edit the model in `models.py`.
+2. Generate a migration and **read it** before trusting it:
+   ```bash
+   python -m alembic revision --autogenerate -m "describe the change"
+   ```
+3. Run the tests, then rebuild with `docker compose up --build -d`. The container applies the new migration on startup.
 
 ## Example request
 
@@ -58,16 +78,18 @@ Ana is returned as `qualified` (email present, bill is 3000). Ben is `unqualifie
 python -m pytest -v
 ```
 
-The suite covers authentication, the qualification rule (including the 3000 boundary), validation errors, the batch limit, deduplication and status filtering. Tests use a throwaway in-memory database and a test key, so they never touch real data or secrets.
+The suite covers authentication, the qualification rule (including the 3000 boundary), validation errors, the batch limit, deduplication and status filtering. Tests use a throwaway in-memory SQLite database and a test key, so they never touch real data or secrets.
 
 ## Project layout
 
 | Path | Purpose |
 |---|---|
-| `main.py` | API, models and database access |
+| `main.py` | API endpoints, request validation and authentication |
+| `models.py` | Database table definitions |
+| `migrations/`, `alembic.ini` | Alembic migration history and configuration |
 | `tests/` | pytest suite |
-| `run_sql.py` | Read-only helper for running hand-written SQL against `leads.db` |
-| `Dockerfile`, `docker-compose.yml` | Container setup (runs as a non-root user) |
+| `run_sql.py` | Read-only helper for running SQL against a local `leads.db` |
+| `Dockerfile`, `docker-compose.yml` | API and PostgreSQL containers (the API runs as a non-root user) |
 | `.env.example` | Template for required settings |
 
 ## Known limitations
@@ -75,11 +97,11 @@ The suite covers authentication, the qualification rule (including the 3000 boun
 - Leads **without an email** cannot be deduplicated, so sending them twice creates two rows.
 - A single shared API key: no per-user keys and no rate limiting per caller.
 - Plain HTTP. Put it behind HTTPS before exposing it beyond localhost.
-- SQLite has no migration tooling yet. Changing the schema means recreating the database.
+- The test suite runs on SQLite, not PostgreSQL, so database-specific behavior is only checked manually.
 
 ## Roadmap
 
-- PostgreSQL instead of SQLite, with migrations
+- GitHub Actions to run the tests on every push
 - LLM-assisted lead scoring
 - n8n integration
 - Live demo
