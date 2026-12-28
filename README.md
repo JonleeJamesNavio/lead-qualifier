@@ -1,4 +1,5 @@
 # Lead Qualifier
+
 ![CI](https://github.com/JonleeJamesNavio/lead-qualifier/actions/workflows/ci.yml/badge.svg)
 
 A small REST API that validates incoming sales leads, qualifies them with a simple rule, stores them in PostgreSQL, and lets you list and filter them. Built to practice backend engineering: FastAPI, SQLModel, SQL, Alembic migrations, pytest and Docker Compose.
@@ -7,18 +8,28 @@ A small REST API that validates incoming sales leads, qualifies them with a simp
 
 ## What it does
 
-- `POST /leads/qualify` takes a list of leads (`name`, `email`, `monthly_bill`), qualifies each one and saves it.
+- `POST /leads/qualify` takes a list of leads, qualifies each one and saves it.
 - **Qualified** means the lead has an email **and** a `monthly_bill` of 3000 or more. Otherwise it is **unqualified**.
-- `GET /leads?status=qualified` lists saved leads, optionally filtered by status.
+- `GET /leads` lists saved leads in a stable order. Filter with `?status=qualified`, and page with `limit` (default 100, maximum 500) and `offset`.
 - `GET /health` reports that the service is running.
+
+Each lead in a request has these fields:
+
+| Field | Required | Notes |
+|---|---|---|
+| `name` | yes | 1 to 200 characters |
+| `monthly_bill` | yes | A number of 0 or more |
+| `email` | no | Trimmed and lowercased; blank counts as no email |
+| `source` | no | Which system sent the lead. Lowercase letters, digits, `_`, `.` and `-`. Default `api` |
+| `external_id` | no | The lead's id in the sending system, such as a CRM contact id |
 
 ## Design decisions
 
-- **Unqualified is not an error.** A lead with a missing email or a low bill is valid data that fails the rule, so it is saved as `unqualified`. Unusable data (a bill of `"abc"` or `-500`, an empty list, more than 100 leads) is rejected with `422` and nothing is saved.
-- **Email identifies a lead.** Emails are trimmed and lowercased. Sending the same email again updates the existing lead instead of creating a duplicate, so retries from automation tools are safe. A unique database constraint backs this up.
+- **Unqualified is not an error.** A lead with a missing email or a low bill is valid data that fails the rule, so it is saved as `unqualified`. Unusable data (a bill of `"abc"` or `-500`, an empty list, more than 100 leads, a bad `source`) is rejected with `422` and nothing is saved.
+- **A lead is recognized by its email, or else by its `source` plus `external_id`.** Sending the same lead again updates the existing row instead of creating a duplicate, so retries from automation tools are safe. Unique database indexes back this up. An update that omits the email keeps the email already stored, and the status is decided from that stored email.
 - **API key authentication.** `POST /leads/qualify` and `GET /leads` require an `X-API-Key` header. The app refuses to start if no key is configured.
-- **Limits.** At most 100 leads per request, and length limits on names and emails.
-- **Schema changes go through migrations.** The app never creates tables itself. Alembic migrations define the schema, and the container applies pending ones on startup. Each lead also has a `source` column (default `api`), added through a migration; the API does not set it yet.
+- **Limits.** At most 100 leads per request, length limits on fields, and a capped page size on the list endpoint.
+- **Schema changes go through migrations.** The app never creates tables itself. Alembic migrations define the schema, and the container applies pending ones on startup.
 
 ## Run it with Docker
 
@@ -61,6 +72,8 @@ fastapi dev main.py
    ```
 3. Run the tests, then rebuild with `docker compose up --build -d`. The container applies the new migration on startup.
 
+CI runs `alembic check`, so a model change without a migration fails the build.
+
 ## Example request
 
 ```bash
@@ -68,10 +81,10 @@ curl -X POST http://127.0.0.1:8000/leads/qualify \
   -H "X-API-Key: $LEAD_API_KEY" \
   -H "Content-Type: application/json" \
   -d '[{"name": "Ana", "email": "ana@example.com", "monthly_bill": 3000},
-       {"name": "Ben", "monthly_bill": 9000}]'
+       {"name": "Ben", "monthly_bill": 9000, "source": "ghl", "external_id": "c-100"}]'
 ```
 
-Ana is returned as `qualified` (email present, bill is 3000). Ben is `unqualified` because he has no email.
+Ana is returned as `qualified` (email present, bill is 3000). Ben is `unqualified` because he has no email, but sending him again with the same `source` and `external_id` updates his row.
 
 ## Tests
 
@@ -79,7 +92,14 @@ Ana is returned as `qualified` (email present, bill is 3000). Ben is `unqualifie
 python -m pytest -v
 ```
 
-The suite covers authentication, the qualification rule (including the 3000 boundary), validation errors, the batch limit, deduplication and status filtering. Tests use a throwaway in-memory SQLite database and a test key, so they never touch real data or secrets.
+By default the tests run on a throwaway in-memory SQLite database with a test key, so they never touch real data or secrets. To run the same suite on PostgreSQL in Docker:
+
+```bash
+docker compose -f docker-compose.test.yml -p leads-test run --rm tests
+docker compose -f docker-compose.test.yml -p leads-test down
+```
+
+CI runs the migrations up, checks them against the models, runs them back down, and then runs the full suite on PostgreSQL.
 
 ## Project layout
 
@@ -89,20 +109,21 @@ The suite covers authentication, the qualification rule (including the 3000 boun
 | `models.py` | Database table definitions |
 | `migrations/`, `alembic.ini` | Alembic migration history and configuration |
 | `tests/` | pytest suite |
+| `docker-compose.test.yml` | Throwaway PostgreSQL plus a test runner |
 | `run_sql.py` | Read-only helper for running SQL against a local `leads.db` |
 | `Dockerfile`, `docker-compose.yml` | API and PostgreSQL containers (the API runs as a non-root user) |
+| `.github/workflows/ci.yml` | Continuous integration |
 | `.env.example` | Template for required settings |
 
 ## Known limitations
 
-- Leads **without an email** cannot be deduplicated, so sending them twice creates two rows.
-- A single shared API key: no per-user keys and no rate limiting per caller.
+- Leads with **neither an email nor an `external_id`** cannot be deduplicated, so sending them twice creates two rows.
+- A single shared API key: no per-caller keys, no revocation and no rate limiting. Any caller can also claim any `source`.
 - Plain HTTP. Put it behind HTTPS before exposing it beyond localhost.
-- The test suite runs on SQLite, not PostgreSQL, so database-specific behavior is only checked manually.
 
 ## Roadmap
 
-- GitHub Actions to run the tests on every push
-- LLM-assisted lead scoring
+- Per-caller API keys with rate limiting
 - n8n integration
-- Live demo
+- LLM-assisted lead scoring
+- HTTPS and a live demo
