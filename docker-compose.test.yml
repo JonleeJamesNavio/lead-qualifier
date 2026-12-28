@@ -1,0 +1,36 @@
+services:
+  test-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: leads_test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d leads_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  tests:
+    image: python:3.14-slim
+    working_dir: /app
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_CACHE_DIR: /pip-cache
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:test@test-db:5432/leads_test
+    volumes:
+      - pip_cache:/pip-cache
+      - ./main.py:/app/main.py:ro
+      - ./models.py:/app/models.py:ro
+      - ./tests:/app/tests:ro
+      - ./pytest.ini:/app/pytest.ini:ro
+      - ./requirements.txt:/app/requirements.txt:ro
+      - ./requirements-dev.txt:/app/requirements-dev.txt:ro
+      - ./alembic.ini:/app/alembic.ini:ro
+      - ./migrations:/app/migrations:ro
+    depends_on:
+      test-db:
+        condition: service_healthy
+    command: sh -c "pip install -q -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider"
+
+volumes:
+  pip_cache:
