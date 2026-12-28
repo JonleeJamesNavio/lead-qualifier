@@ -3,7 +3,7 @@ import secrets
 from typing import Annotated, Literal
 
 from dotenv import load_dotenv
-from fastapi import Body, Depends, FastAPI, HTTPException, Security
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Security
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
@@ -42,6 +42,10 @@ class Lead(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     email: str | None = Field(default=None, max_length=254)
     monthly_bill: float = Field(ge=0, allow_inf_nan=False)
+    source: str = Field(
+        default="api", min_length=1, max_length=50, pattern=r"^[a-z0-9_.-]+$"
+    )
+    external_id: str | None = Field(default=None, max_length=200)
 
     @field_validator("email")
     @classmethod
@@ -51,6 +55,19 @@ class Lead(BaseModel):
         value = value.strip().lower()
         return value or None  # blank becomes None, meaning "no email"
 
+    @field_validator("source", mode="before")
+    @classmethod
+    def normalize_source(cls, value):
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("external_id")
+    @classmethod
+    def normalize_external_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
 
 app = FastAPI()
 
@@ -58,6 +75,24 @@ app = FastAPI()
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+def find_existing(session: Session, lead: Lead) -> LeadRecord | None:
+    """A lead is known by its email, or else by its source and external id."""
+    if lead.email:
+        record = session.exec(
+            select(LeadRecord).where(LeadRecord.email == lead.email)
+        ).first()
+        if record:
+            return record
+    if lead.external_id:
+        return session.exec(
+            select(LeadRecord).where(
+                LeadRecord.source == lead.source,
+                LeadRecord.external_id == lead.external_id,
+            )
+        ).first()
+    return None
 
 
 @app.post("/leads/qualify", dependencies=[Depends(require_api_key)])
@@ -69,21 +104,24 @@ def qualify(
 ):
     saved = []
     for lead in leads:
-        if lead.email and lead.monthly_bill >= 3000:
+        record = find_existing(session, lead)
+
+        # An update without an email keeps the email we already know.
+        email = lead.email or (record.email if record else None)
+        if email and lead.monthly_bill >= 3000:
             status = "qualified"
         else:
             status = "unqualified"
 
-        record = None
-        if lead.email:
-            record = session.exec(
-                select(LeadRecord).where(LeadRecord.email == lead.email)
-            ).first()
-
-        if record:  # same email seen before: update instead of duplicating
+        if record:
             record.name = lead.name
             record.monthly_bill = lead.monthly_bill
             record.status = status
+            if lead.email:
+                record.email = lead.email
+            if lead.external_id and record.external_id is None:
+                record.source = lead.source
+                record.external_id = lead.external_id
         else:
             record = LeadRecord(**lead.model_dump(), status=status)
 
@@ -106,8 +144,11 @@ def qualify(
 def list_leads(
     session: SessionDep,
     status: Literal["qualified", "unqualified"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ):
     query = select(LeadRecord)
     if status:
         query = query.where(LeadRecord.status == status)
+    query = query.order_by(LeadRecord.id).offset(offset).limit(limit)
     return session.exec(query).all()
